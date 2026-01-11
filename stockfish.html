@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>JS Engine vs Stockfish</title>
+
+<style>
+body { font-family: Arial; text-align: center; }
+#board {
+  display: grid;
+  grid-template-columns: repeat(8, 60px);
+  width: 480px;
+  margin: 20px auto;
+  border: 2px solid #333;
+}
+.sq {
+  width: 60px;
+  height: 60px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 34px;
+  cursor: pointer;
+  user-select: none;
+}
+.light { background: #eee; }
+.dark { background: #999; }
+.sel { outline: 3px solid red; }
+#log {
+  white-space: pre-wrap;
+  text-align: left;
+  width: 480px;
+  margin: 10px auto;
+  font-family: monospace;
+}
+</style>
+</head>
+
+<body>
+<h2>JS Chess Engine vs Stockfish</h2>
+<div id="board"></div>
+<pre id="log"></pre>
+
+<script>
+// ===================== CONSTANTS =====================
+const UI = {
+  wP:'♙', wN:'♘', wB:'♗', wR:'♖', wQ:'♕', wK:'♔',
+  bP:'♟', bN:'♞', bB:'♝', bR:'♜', bQ:'♛', bK:'♚',
+  '--':''
+};
+const PIECE_VALUE = {P:100,N:320,B:330,R:500,Q:900,K:20000};
+const INF = 1e9;
+
+// ===================== BOARD =====================
+let board=[], turn='w', selected=null, moveHistory=[];
+
+function resetBoard(){
+  board=[
+'bR','bN','bB','bQ','bK','bB','bN','bR',
+'bP','bP','bP','bP','bP','bP','bP','bP',
+'--','--','--','--','--','--','--','--',
+'--','--','--','--','--','--','--','--',
+'--','--','--','--','--','--','--','--',
+'--','--','--','--','--','--','--','--',
+'wP','wP','wP','wP','wP','wP','wP','wP',
+'wR','wN','wB','wQ','wK','wB','wN','wR'
+  ];
+  turn='w';
+  selected=null;
+  moveHistory=[];
+}
+
+// ===================== HELPERS =====================
+const onBoard=i=>i>=0&&i<64;
+const file=i=>i&7;
+const rank=i=>i>>3;
+
+function coordToUCI(f,t){
+  const files='abcdefgh';
+  return files[f%8]+(8-rank(f))+files[t%8]+(8-rank(t));
+}
+function uciToCoord(m){
+  const files='abcdefgh';
+  const f=(files.indexOf(m[0]))+(8-parseInt(m[1]))*8;
+  const t=(files.indexOf(m[2]))+(8-parseInt(m[3]))*8;
+  return {f,t};
+}
+
+// ===================== EVAL =====================
+function evaluate(){
+  let s=0;
+  for(const p of board){
+    if(p!=='--') s+=(p[0]==='w'?1:-1)*PIECE_VALUE[p[1]];
+  }
+  return s;
+}
+
+// ===================== MOVE GEN =====================
+function slide(i,c,dirs,m){
+  for(const d of dirs){
+    let t=i+d, pf=file(i);
+    while(onBoard(t)){
+      const tf=file(t);
+      if(Math.abs(tf-pf)>1 && Math.abs(d)%8!==0) break;
+      if(board[t]==='--') m.push({f:i,t});
+      else{
+        if(board[t][0]!==c) m.push({f:i,t});
+        break;
+      }
+      pf=tf; t+=d;
+    }
+  }
+}
+
+function pseudoMoves(c){
+  const m=[];
+  for(let i=0;i<64;i++){
+    const p=board[i];
+    if(p==='--'||p[0]!==c) continue;
+    const r=rank(i);
+
+    switch(p[1]){
+      case 'P': {
+        const d=c==='w'?-8:8;
+        const o=i+d;
+        if(onBoard(o)&&board[o]==='--'){
+          m.push({f:i,t:o});
+          if((c==='w'&&r===6)||(c==='b'&&r===1)){
+            const t2=i+2*d;
+            if(board[t2]==='--') m.push({f:i,t:t2});
+          }
+        }
+        for(const dx of[-1,1]){
+          const t=i+d+dx;
+          if(onBoard(t)&&board[t]!=='--'&&board[t][0]!==c)
+            m.push({f:i,t});
+        }
+      } break;
+
+      case 'N':
+        for(const d of[-17,-15,-10,-6,6,10,15,17]){
+          const t=i+d;
+          if(onBoard(t)&&(board[t]==='--'||board[t][0]!==c))
+            m.push({f:i,t});
+        } break;
+
+      case 'B': slide(i,c,[-9,-7,7,9],m); break;
+      case 'R': slide(i,c,[-8,8,-1,1],m); break;
+      case 'Q': slide(i,c,[-9,-8,-7,-1,1,7,8,9],m); break;
+
+      case 'K':
+        for(const d of[-9,-8,-7,-1,1,7,8,9]){
+          const t=i+d;
+          if(onBoard(t)&&(board[t]==='--'||board[t][0]!==c))
+            m.push({f:i,t});
+        } break;
+    }
+  }
+  return m;
+}
+
+// ===================== MAKE / UNDO =====================
+function make(m){
+  const cap=board[m.t];
+  board[m.t]=board[m.f];
+  board[m.f]='--';
+  turn=turn==='w'?'b':'w';
+  return cap;
+}
+function undo(m,cap){
+  turn=turn==='w'?'b':'w';
+  board[m.f]=board[m.t];
+  board[m.t]=cap;
+}
+
+// ===================== SEARCH =====================
+function negamax(d,a,b,side){
+  if(d===0) return evaluate();
+  let best=-INF;
+  for(const m of pseudoMoves(side)){
+    const cap=make(m);
+    const v=-negamax(d-1,-b,-a,turn);
+    undo(m,cap);
+    if(v>best) best=v;
+    if(v>a) a=v;
+    if(a>=b) break;
+  }
+  return best;
+}
+
+function think(depth){
+  let best=null, bs=-INF;
+  for(const m of pseudoMoves(turn)){
+    const cap=make(m);
+    const s=-negamax(depth-1,-INF,INF,turn);
+    undo(m,cap);
+    if(s>bs){bs=s;best=m;}
+  }
+  return best;
+}
+
+// ===================== UI =====================
+const bd=document.getElementById('board');
+const log=document.getElementById('log');
+
+function draw(){
+  bd.innerHTML='';
+  for(let i=0;i<64;i++){
+    const d=document.createElement('div');
+    d.className='sq '+(((i>>3)+i)%2?'dark':'light');
+    d.textContent=UI[board[i]];
+    if(i===selected) d.classList.add('sel');
+    d.onclick=()=>click(i);
+    bd.appendChild(d);
+  }
+}
+
+function click(i){
+  if(turn!=='w') return;
+  if(selected===null){
+    if(board[i]!=='--'&&board[i][0]==='w') selected=i;
+  } else {
+    const move=pseudoMoves('w').find(x=>x.f===selected&&x.t===i);
+    selected=null;
+    if(move){
+      moveHistory.push(coordToUCI(move.f,move.t));
+      make(move);
+      draw();
+      setTimeout(stockfishMove,100);
+    }
+  }
+  draw();
+}
+
+// ===================== STOCKFISH =====================
+const sf = new Worker("https://cdn.jsdelivr.net/npm/stockfish.wasm@0.10.0/stockfish.min.js");
+sf.onmessage = e=>{
+  if(e.data.startsWith("bestmove")){
+    const uci=e.data.split(" ")[1];
+    const m=uciToCoord(uci);
+    moveHistory.push(uci);
+    make(m);
+    draw();
+  }
+};
+
+function stockfishMove(){
+  sf.postMessage("position startpos moves "+moveHistory.join(" "));
+  sf.postMessage("go depth 8");
+}
+
+// ===================== START =====================
+resetBoard();
+draw();
+</script>
+</body>
+</html>
